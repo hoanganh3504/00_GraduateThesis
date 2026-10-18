@@ -1,0 +1,25 @@
+!SESSION 2026-10-19 00:15:06.649 -----------------------------------------------
+eclipse.buildId=Version 2.1.0
+java.version=21.0.9
+java.vendor=Eclipse Adoptium
+BootLoader constants: OS=win32, ARCH=x86_64, WS=win32, NL=en_US
+Command-line arguments:  -os win32 -ws win32 -arch x86_64
+
+!ENTRY com.st.stm32cube.ide.mcu.informationcenter 1 1 2026-10-19 00:15:34.008
+!MESSAGE Log4j2 initialized with config file C:\Workspace\00_GraduateThesis\.metadata\.log4j2.xml
+
+!ENTRY com.st.stm32cube.ide.mcu.ide 1 1 2026-10-19 00:15:38.314
+!MESSAGE Started RMI Server, listening on port 41337
+
+!ENTRY com.st.stm32cube.ide.mpu.remote.serial 1 1 2026-10-19 00:15:39.017
+!MESSAGE Executed PowerShell command powershell.exe -Command "Get-CimInstance -ClassName Win32_SerialPort | Select-Object -ExpandProperty DeviceID":
+
+
+!ENTRY com.st.stm32cube.ide.mpu.remote.serial 1 1 2026-10-19 00:15:39.019
+!MESSAGE port: 
+
+!ENTRY org.eclipse.cdt.core 1 0 2026-10-19 00:22:42.791
+!MESSAGE Indexed 'Node1_ECM' (3 sources, 53 headers) in 0.629 sec: 1,954 declarations; 2,863 references; 0 unresolved inclusions; 1 syntax errors; 2 unresolved names (0.042%)
+
+!ENTRY org.eclipse.cdt.core 1 0 2026-10-19 00:33:27.451
+!MESSAGE Indexed 'Node1_ECM' (3 sources, 53 headers) in 0.178 sec: 1,954 declarations; 2,863 references; 0 unresolved inclusions; 1 syntax errors; 2 unresolved names (0.042%)
