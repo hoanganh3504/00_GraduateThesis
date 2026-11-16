@@ -49,6 +49,7 @@ CAN_RxHeaderTypeDef RxHeader;
 uint8_t TxData[8], RxData[8];
 uint32_t TxMailbox;
 volatile uint32_t tx_ok = 0, tx_err = 0, rx_cnt = 0;
+volatile uint16_t throttle_raw = 0;   /* received from Node 1, 0..4095 */
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -278,10 +279,11 @@ static void MX_GPIO_Init(void)
 void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *h)
 {
     if (HAL_CAN_GetRxMessage(h, CAN_RX_FIFO0, &RxHeader, RxData) == HAL_OK &&
-        RxHeader.StdId == 0x100 && RxData[0] == 0xAA && RxData[1] == 0xBB)
+        RxHeader.StdId == 0x100U && RxHeader.IDE == CAN_ID_STD && RxHeader.DLC == 2U)
     {
+        throttle_raw = (uint16_t)((((uint16_t)RxData[0] << 8) | RxData[1]) & 0x0FFFU);
         rx_cnt++;
-        HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_6);   /* D2 đổi khi nhận */
+        if ((rx_cnt % 20U) == 0U) HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_6);   /* D2: heartbeat ~1 Hz */
     }
 }
 /* USER CODE END 4 */
