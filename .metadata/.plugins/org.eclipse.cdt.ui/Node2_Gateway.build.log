@@ -1,0 +1,10 @@
+23:24:04 **** Incremental Build of configuration Debug for project Node2_Gateway ****
+make -j12 all 
+arm-none-eabi-size  Node2_Gateway.elf 
+   text	   data	    bss	    dec	    hex	filename
+   9460	     12	   1676	  11148	   2b8c	Node2_Gateway.elf
+Finished building: default.size.stdout
+ 
+
+23:24:04 Build Finished. 0 errors, 0 warnings. (took 194ms)
+
