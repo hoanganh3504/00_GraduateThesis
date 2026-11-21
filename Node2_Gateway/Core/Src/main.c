@@ -32,6 +32,7 @@
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
 #define CAN_SELFTEST 0
+#define PIN_FINDER 0   /* 1: read GPIO ports A..E into pf_* to find which pin a button/wire is on. Set 0 when done */
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -50,6 +51,14 @@ uint8_t TxData[8], RxData[8];
 uint32_t TxMailbox;
 volatile uint32_t tx_ok = 0, tx_err = 0, rx_cnt = 0;
 volatile uint16_t throttle_raw = 0;   /* received from Node 1, 0..4095 */
+CAN_TxHeaderTypeDef TxHeaderIdle;      /* ID 0x200: idle command to Node 1 */
+uint8_t TxDataIdle[1];
+uint32_t TxMailboxIdle;
+volatile uint8_t  idle_mode = 0;         /* 0 = normal, 1 = idle (toggled by button PC0) */
+volatile uint32_t idle_tx_cnt = 0;
+volatile uint32_t press_cnt = 0;        /* debounced button presses accepted */
+volatile uint32_t busoff_cnt = 0;       /* number of bus-off events seen */
+volatile uint16_t pf_A = 0, pf_B = 0, pf_C = 0, pf_D = 0, pf_E = 0;   /* pin finder: raw port input values */
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -132,12 +141,26 @@ TxHeader.RTR = CAN_RTR_DATA;
 TxHeader.DLC = 2;
 TxHeader.TransmitGlobalTime = DISABLE;
 
+CLEAR_BIT(hcan1.Instance->MCR, CAN_MCR_DBF);   /* keep CAN running while the debugger halts the core */
 if (HAL_CAN_Start(&hcan1) != HAL_OK ||
     HAL_CAN_ActivateNotification(&hcan1, CAN_IT_RX_FIFO0_MSG_PENDING) != HAL_OK)
 {
     HAL_GPIO_WritePin(GPIOA, GPIO_PIN_7, GPIO_PIN_RESET);   /* D3 sáng: lỗi khởi động */
     while (1) {}
 }
+TxHeaderIdle.StdId = 0x200;
+TxHeaderIdle.IDE = CAN_ID_STD;
+TxHeaderIdle.RTR = CAN_RTR_DATA;
+TxHeaderIdle.DLC = 1;
+TxHeaderIdle.TransmitGlobalTime = DISABLE;
+#if PIN_FINDER
+{
+    GPIO_InitTypeDef gf = {0};
+    __HAL_RCC_GPIOC_CLK_ENABLE(); __HAL_RCC_GPIOD_CLK_ENABLE(); __HAL_RCC_GPIOE_CLK_ENABLE();
+    gf.Mode = GPIO_MODE_INPUT; gf.Pull = GPIO_PULLUP; gf.Pin = GPIO_PIN_All;
+    HAL_GPIO_Init(GPIOC, &gf); HAL_GPIO_Init(GPIOD, &gf); HAL_GPIO_Init(GPIOE, &gf);
+}
+#endif
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -156,6 +179,47 @@ if (HAL_GetTick() - t0 >= 500)
     if (HAL_CAN_AddTxMessage(&hcan1, &TxHeader, TxData, &TxMailbox) == HAL_OK) tx_ok++;
     else { tx_err++; HAL_GPIO_WritePin(GPIOA, GPIO_PIN_7, GPIO_PIN_RESET); }
 }
+#endif
+
+    {
+        /* ---- Idle button (PC0, active low), debounced on BOTH edges. Each press toggles normal <-> idle ---- */
+        static uint8_t  btn_raw_last = 1U;   /* last raw reading */
+        static uint8_t  btn_stable   = 1U;   /* debounced state: 1 = released, 0 = pressed */
+        static uint32_t btn_chg_t    = 0U;   /* time of last raw change */
+        static uint32_t idle_t       = 0U;
+        static uint8_t  boff_prev    = 0U;
+        uint32_t t_now = HAL_GetTick();
+        uint8_t  raw = (HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_0) == GPIO_PIN_SET) ? 1U : 0U;
+
+        if (raw != btn_raw_last) { btn_raw_last = raw; btn_chg_t = t_now; }
+        if ((btn_stable != btn_raw_last) && ((t_now - btn_chg_t) >= 25U))   /* stable for 25 ms */
+        {
+            btn_stable = btn_raw_last;
+            if (btn_stable == 0U)           /* confirmed press */
+            {
+                press_cnt++;
+                idle_mode ^= 1U;
+                idle_t = t_now - 200U;      /* send immediately */
+            }
+        }
+        HAL_GPIO_WritePin(GPIOA, GPIO_PIN_7, (btn_stable != 0U) ? GPIO_PIN_SET : GPIO_PIN_RESET);   /* D3 on while (debounced) pressed */
+
+        {   /* bus-off event counter (AutoBusOff recovers by itself; this only counts) */
+            uint8_t boff = ((hcan1.Instance->ESR & CAN_ESR_BOFF) != 0U) ? 1U : 0U;
+            if ((boff != 0U) && (boff_prev == 0U)) busoff_cnt++;
+            boff_prev = boff;
+        }
+
+        if ((t_now - idle_t) >= 200U)   /* repeat every 200 ms so Node 1 keeps the state */
+        {
+            idle_t = t_now;
+            TxDataIdle[0] = idle_mode;
+            if (HAL_CAN_AddTxMessage(&hcan1, &TxHeaderIdle, TxDataIdle, &TxMailboxIdle) == HAL_OK) idle_tx_cnt++;
+        }
+    }
+#if PIN_FINDER
+    pf_A = (uint16_t)GPIOA->IDR; pf_B = (uint16_t)GPIOB->IDR; pf_C = (uint16_t)GPIOC->IDR;
+    pf_D = (uint16_t)GPIOD->IDR; pf_E = (uint16_t)GPIOE->IDR;
 #endif
   }
   /* USER CODE END 3 */
@@ -228,7 +292,7 @@ static void MX_CAN1_Init(void)
   hcan1.Init.TimeSeg1 = CAN_BS1_11TQ;
   hcan1.Init.TimeSeg2 = CAN_BS2_2TQ;
   hcan1.Init.TimeTriggeredMode = DISABLE;
-  hcan1.Init.AutoBusOff = DISABLE;
+  hcan1.Init.AutoBusOff = ENABLE;
   hcan1.Init.AutoWakeUp = DISABLE;
   hcan1.Init.AutoRetransmission = ENABLE;
   hcan1.Init.ReceiveFifoLocked = DISABLE;
@@ -257,11 +321,18 @@ static void MX_GPIO_Init(void)
 
   /* GPIO Ports Clock Enable */
   __HAL_RCC_GPIOH_CLK_ENABLE();
+  __HAL_RCC_GPIOC_CLK_ENABLE();
   __HAL_RCC_GPIOA_CLK_ENABLE();
   __HAL_RCC_GPIOB_CLK_ENABLE();
 
   /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(GPIOA, GPIO_PIN_6|GPIO_PIN_7, GPIO_PIN_SET);
+
+  /*Configure GPIO pin : PC0 */
+  GPIO_InitStruct.Pin = GPIO_PIN_0;
+  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+  GPIO_InitStruct.Pull = GPIO_PULLUP;
+  HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
 
   /*Configure GPIO pins : PA6 PA7 */
   GPIO_InitStruct.Pin = GPIO_PIN_6|GPIO_PIN_7;

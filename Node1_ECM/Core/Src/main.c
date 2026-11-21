@@ -57,6 +57,11 @@ CAN_RxHeaderTypeDef RxHeader;
 uint8_t RxData[8];
 volatile uint32_t tx_ok = 0, tx_err = 0, rx_cnt = 0;
 volatile uint16_t throttle_raw = 0;   /* ADC 0..4095 (PA1) */
+volatile uint16_t throttle_tx = 0;    /* value actually sent in 0x100 (0 while idle) */
+volatile uint8_t  idle_cmd = 0;       /* from Node 2, ID 0x200: 0 = normal, 1 = idle */
+volatile uint32_t last_idle_ms = 0;   /* tick of last 0x200 frame */
+volatile uint32_t idle_rx_cnt = 0;
+volatile uint32_t busoff_cnt = 0;      /* number of bus-off events seen */
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -141,6 +146,7 @@ HAL_GPIO_WritePin(GPIOA, GPIO_PIN_8, GPIO_PIN_SET);   /* D0 tắt */
 HAL_GPIO_WritePin(GPIOD, GPIO_PIN_2, GPIO_PIN_SET);   /* D1 tắt */
 HAL_GPIO_WritePin(GPIOC, GPIO_PIN_8, GPIO_PIN_RESET); /* LED ngoài tắt */
 
+CLEAR_BIT(hcan.Instance->MCR, CAN_MCR_DBF);   /* keep CAN running while the debugger halts the core */
 if (HAL_CAN_Start(&hcan) != HAL_OK) {
     HAL_GPIO_WritePin(GPIOA, GPIO_PIN_8, GPIO_PIN_RESET); /* D0 sáng: Start lỗi */
     while (1) {}
@@ -171,6 +177,18 @@ if (HAL_ADCEx_Calibration_Start(&hadc1) != HAL_OK) {
     {
         static uint32_t t_tx = 0;
         uint32_t t_now = HAL_GetTick();
+
+        {   /* bus-off event counter (AutoBusOff recovers by itself; this only counts) */
+            static uint8_t boff_prev = 0U;
+            uint8_t boff = ((hcan.Instance->ESR & CAN_ESR_BOFF) != 0U) ? 1U : 0U;
+            if ((boff != 0U) && (boff_prev == 0U)) busoff_cnt++;
+            boff_prev = boff;
+        }
+
+        /* Fail-safe: no 0x200 frame for 1 s -> back to normal mode */
+        if ((idle_cmd != 0U) && ((int32_t)(t_now - last_idle_ms) > 1000)) idle_cmd = 0U;
+        HAL_GPIO_WritePin(GPIOD, GPIO_PIN_2, (idle_cmd != 0U) ? GPIO_PIN_RESET : GPIO_PIN_SET);   /* D1 on = idle */
+
         if ((t_now - t_tx) >= 50U)
         {
             t_tx = t_now;
@@ -178,8 +196,9 @@ if (HAL_ADCEx_Calibration_Start(&hadc1) != HAL_OK) {
             if (HAL_ADC_PollForConversion(&hadc1, 5) == HAL_OK)
             {
                 throttle_raw = (uint16_t)HAL_ADC_GetValue(&hadc1);
-                TxData[0] = (uint8_t)(throttle_raw >> 8);
-                TxData[1] = (uint8_t)(throttle_raw & 0xFFU);
+                throttle_tx  = (idle_cmd != 0U) ? 0U : throttle_raw;
+                TxData[0] = (uint8_t)(throttle_tx >> 8);
+                TxData[1] = (uint8_t)(throttle_tx & 0xFFU);
                 if (HAL_CAN_AddTxMessage(&hcan, &TxHeader, TxData, &TxMailbox) == HAL_OK)
                 {
                     tx_ok++;
@@ -313,7 +332,7 @@ static void MX_CAN_Init(void)
   hcan.Init.TimeSeg1 = CAN_BS1_14TQ;
   hcan.Init.TimeSeg2 = CAN_BS2_3TQ;
   hcan.Init.TimeTriggeredMode = DISABLE;
-  hcan.Init.AutoBusOff = DISABLE;
+  hcan.Init.AutoBusOff = ENABLE;
   hcan.Init.AutoWakeUp = DISABLE;
   hcan.Init.AutoRetransmission = ENABLE;
   hcan.Init.ReceiveFifoLocked = DISABLE;
@@ -423,13 +442,12 @@ static void MX_GPIO_Init(void)
 /* USER CODE BEGIN 4 */
 void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *h)
 {
-    if (HAL_CAN_GetRxMessage(h, CAN_RX_FIFO0, &RxHeader, RxData) == HAL_OK)
+    if (HAL_CAN_GetRxMessage(h, CAN_RX_FIFO0, &RxHeader, RxData) == HAL_OK &&
+        RxHeader.StdId == 0x200U && RxHeader.IDE == CAN_ID_STD && RxHeader.DLC == 1U)
     {
-        if (RxHeader.StdId == 0x100 && RxData[0] == 0xAA && RxData[1] == 0xBB)
-        {
-            rx_cnt++;
-            HAL_GPIO_TogglePin(GPIOD, GPIO_PIN_2);        /* D1 đổi: nhận OK */
-        }
+        idle_cmd = (RxData[0] != 0U) ? 1U : 0U;
+        last_idle_ms = HAL_GetTick();
+        idle_rx_cnt++;
     }
 }
 /* USER CODE END 4 */

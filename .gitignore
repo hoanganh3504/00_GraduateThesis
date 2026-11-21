@@ -1,0 +1,23 @@
+# ---- STM32CubeIDE / Eclipse workspace (local state, not source) ----
+.metadata/
+
+# ---- Build output ----
+Debug/
+Release/
+*.o
+*.d
+*.su
+*.cyclo
+*.elf
+*.map
+*.srec
+*.bin
+*.hex
+
+# ---- Local backups made while editing ----
+*.bak
+*.before_*
+
+# ---- OS / editor noise ----
+Thumbs.db
+.DS_Store
