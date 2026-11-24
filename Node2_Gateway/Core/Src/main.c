@@ -21,7 +21,7 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-
+#include "lin_frame.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -33,6 +33,25 @@
 /* USER CODE BEGIN PD */
 #define CAN_SELFTEST 0
 #define PIN_FINDER 0   /* 1: read GPIO ports A..E into pf_* to find which pin a button/wire is on. Set 0 when done */
+
+/* BCM buttons */
+#define BTN_HEAD_PORT    GPIOE
+#define BTN_HEAD_PIN     GPIO_PIN_4   /* pull-up, active LOW */
+#define BTN_TURN_L_PORT  GPIOE
+#define BTN_TURN_L_PIN   GPIO_PIN_3   /* pull-up, active LOW */
+#define BTN_TURN_R_PORT  GPIOA
+#define BTN_TURN_R_PIN   GPIO_PIN_0   /* WK_UP pull-down, active HIGH */
+#define BTN_HAZ_PORT     GPIOC
+#define BTN_HAZ_PIN      GPIO_PIN_1   /* pull-up, active LOW */
+
+/* LIN frame IDs */
+#define LIN_ID_CMD   0x10U   /* BCM -> FLM: lamp command  (master sends data) */
+#define LIN_ID_FB    0x11U   /* FLM -> BCM: lamp feedback (slave sends data) */
+
+/* lamp_cmd bit mask */
+#define LAMP_HEAD    (1u << 0)   /* bit 0: headlamp */
+#define LAMP_LEFT    (1u << 1)   /* bit 1: left turn */
+#define LAMP_RIGHT   (1u << 2)   /* bit 2: right turn */
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -42,6 +61,8 @@
 
 /* Private variables ---------------------------------------------------------*/
 CAN_HandleTypeDef hcan1;
+
+UART_HandleTypeDef huart2;
 
 /* USER CODE BEGIN PV */
 volatile uint8_t pb8_dom = 9, pb8_rec = 9;   /* PB9 wiring test result, remove when test is done */
@@ -59,19 +80,78 @@ volatile uint32_t idle_tx_cnt = 0;
 volatile uint32_t press_cnt = 0;        /* debounced button presses accepted */
 volatile uint32_t busoff_cnt = 0;       /* number of bus-off events seen */
 volatile uint16_t pf_A = 0, pf_B = 0, pf_C = 0, pf_D = 0, pf_E = 0;   /* pin finder: raw port input values */
+
+/* LIN master state */
+volatile uint8_t  lin_lamp_cmd  = 0u;   /* bits: HEAD=0, TURN_L=1, TURN_R=2 */
+volatile uint8_t  lin_lamp_fb   = 0u;   /* latest feedback byte from FLM */
+volatile uint8_t  lin_fb_valid  = 0u;   /* 1 = fresh feedback available */
+volatile uint32_t lin_tx_cnt    = 0u;   /* frames successfully sent  (slot 0) */
+volatile uint32_t lin_rx_cnt    = 0u;   /* frames successfully received (slot 1) */
+volatile uint32_t lin_rx_err    = 0u;   /* receive / checksum errors */
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_CAN1_Init(void);
+static void MX_USART2_UART_Init(void);
 /* USER CODE BEGIN PFP */
 
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+/* ===== LIN master helper functions ===== */
 
+/* Send a LIN frame where master provides the response (BCM -> FLM, e.g. frame 0x10).
+   Protocol: break -> sync -> PID -> data -> checksum (enhanced, 1 data byte). */
+static void lin_master_send(uint8_t id, uint8_t data)
+{
+    uint8_t pid    = lin_protected_id(id);
+    uint8_t chk    = lin_checksum(pid, &data, 1u, LIN_CHECKSUM_ENHANCED);
+    uint8_t buf[4] = { LIN_SYNC_BYTE, pid, data, chk };
+
+    __HAL_UART_CLEAR_PEFLAG(&huart2);
+    __HAL_UART_CLEAR_FLAG(&huart2, UART_FLAG_LBD);
+
+    if (HAL_LIN_SendBreak(&huart2) != HAL_OK) { lin_rx_err++; return; }
+    HAL_Delay(2);   /* wait for 13-bit break + 1-bit delimiter at 19200 baud */
+
+    __HAL_UART_CLEAR_PEFLAG(&huart2);
+    __HAL_UART_CLEAR_FLAG(&huart2, UART_FLAG_LBD);
+
+    HAL_UART_Transmit(&huart2, buf, 4u, 10u);
+    lin_tx_cnt++;
+}
+
+/* Send LIN header and receive slave response (FLM -> BCM, e.g. frame 0x11).
+   Returns 1 and writes *data_out on success; increments lin_rx_err and returns 0 on failure. */
+static uint8_t lin_master_recv(uint8_t id, uint8_t *data_out)
+{
+    uint8_t pid    = lin_protected_id(id);
+    uint8_t hdr[2] = { LIN_SYNC_BYTE, pid };
+    uint8_t rsp[2];
+    uint8_t got = 0u, got_len = 0u;
+
+    __HAL_UART_CLEAR_PEFLAG(&huart2);
+    __HAL_UART_CLEAR_FLAG(&huart2, UART_FLAG_LBD);
+
+    if (HAL_LIN_SendBreak(&huart2) != HAL_OK) { lin_rx_err++; return 0u; }
+    HAL_Delay(2);
+
+    __HAL_UART_CLEAR_PEFLAG(&huart2);
+    __HAL_UART_CLEAR_FLAG(&huart2, UART_FLAG_LBD);
+
+    HAL_UART_Transmit(&huart2, hdr, 2u, 5u);
+
+    /* 15 ms timeout: slave sees break + header -> responds with 1 data byte + checksum */
+    if (HAL_UART_Receive(&huart2, rsp, 2u, 15u) != HAL_OK) { lin_rx_err++; return 0u; }
+    if (lin_parse_response(pid, rsp, 2u, LIN_CHECKSUM_ENHANCED,
+                           &got, 1u, &got_len) != LIN_OK) { lin_rx_err++; return 0u; }
+    *data_out = got;
+    lin_rx_cnt++;
+    return 1u;
+}
 /* USER CODE END 0 */
 
 /**
@@ -104,6 +184,7 @@ int main(void)
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
   MX_CAN1_Init();
+  MX_USART2_UART_Init();
   /* USER CODE BEGIN 2 */
 #if 0   /* PB9/PB8 wiring test. Set to 0 when finished */
 {
@@ -217,6 +298,82 @@ if (HAL_GetTick() - t0 >= 500)
             if (HAL_CAN_AddTxMessage(&hcan1, &TxHeaderIdle, TxDataIdle, &TxMailboxIdle) == HAL_OK) idle_tx_cnt++;
         }
     }
+    /* ── BCM buttons: debounced toggle (50 ms), edge-detect on press ── */
+    {
+        uint32_t tb = HAL_GetTick();
+        /* Headlamp - PE4, pull-up, active LOW */
+        {
+            static uint8_t  p = 1u; static uint32_t t = 0u;
+            uint8_t r = (HAL_GPIO_ReadPin(BTN_HEAD_PORT, BTN_HEAD_PIN) == GPIO_PIN_RESET) ? 1u : 0u;
+            if (r && !p && (int32_t)(tb - t) > 50) { lin_lamp_cmd ^= LAMP_HEAD; t = tb; }
+            p = r;
+        }
+        /* Turn left - PE3, pull-up, active LOW  (mutually exclusive with right) */
+        {
+            static uint8_t  p = 1u; static uint32_t t = 0u;
+            uint8_t r = (HAL_GPIO_ReadPin(BTN_TURN_L_PORT, BTN_TURN_L_PIN) == GPIO_PIN_RESET) ? 1u : 0u;
+            if (r && !p && (int32_t)(tb - t) > 50)
+            {
+                if (lin_lamp_cmd & LAMP_LEFT) lin_lamp_cmd &= ~LAMP_LEFT;
+                else { lin_lamp_cmd &= ~LAMP_RIGHT; lin_lamp_cmd |= LAMP_LEFT; }
+                t = tb;
+            }
+            p = r;
+        }
+        /* Turn right - PA0 WK_UP, pull-down, active HIGH (mutually exclusive with left) */
+        {
+            static uint8_t  p = 0u; static uint32_t t = 0u;
+            uint8_t r = (HAL_GPIO_ReadPin(BTN_TURN_R_PORT, BTN_TURN_R_PIN) == GPIO_PIN_SET) ? 1u : 0u;
+            if (r && !p && (int32_t)(tb - t) > 50)
+            {
+                if (lin_lamp_cmd & LAMP_RIGHT) lin_lamp_cmd &= ~LAMP_RIGHT;
+                else { lin_lamp_cmd &= ~LAMP_LEFT; lin_lamp_cmd |= LAMP_RIGHT; }
+                t = tb;
+            }
+            p = r;
+        }
+        /* Hazard - PC1, pull-up, active LOW  (sets both L+R; clears if both already set) */
+        {
+            static uint8_t  p = 1u; static uint32_t t = 0u;
+            uint8_t r = (HAL_GPIO_ReadPin(BTN_HAZ_PORT, BTN_HAZ_PIN) == GPIO_PIN_RESET) ? 1u : 0u;
+            if (r && !p && (int32_t)(tb - t) > 50)
+            {
+                uint8_t haz = LAMP_LEFT | LAMP_RIGHT;
+                if ((lin_lamp_cmd & haz) == haz) lin_lamp_cmd &= ~haz;
+                else lin_lamp_cmd |= haz;
+                t = tb;
+            }
+            p = r;
+        }
+    }
+
+    /* ── LIN master schedule: slot 0 @ 0 ms, slot 1 @ 50 ms -> 100 ms period ── */
+    {
+        static uint32_t t_lin = 0u;
+        static uint8_t  slot  = 0u;
+        uint32_t tn = HAL_GetTick();
+        if ((int32_t)(tn - t_lin) >= 50)
+        {
+            t_lin += 50u;
+            if (slot == 0u)
+            {
+                /* Slot 0: BCM sends lamp command to FLM (frame 0x10, master provides 1 byte) */
+                lin_master_send(LIN_ID_CMD, lin_lamp_cmd);
+            }
+            else
+            {
+                /* Slot 1: BCM requests lamp status from FLM (frame 0x11, slave responds 1 byte) */
+                uint8_t fb;
+                if (lin_master_recv(LIN_ID_FB, &fb))
+                {
+                    lin_lamp_fb  = fb;
+                    lin_fb_valid = 1u;
+                }
+            }
+            slot ^= 1u;
+        }
+    }
+
 #if PIN_FINDER
     pf_A = (uint16_t)GPIOA->IDR; pf_B = (uint16_t)GPIOB->IDR; pf_C = (uint16_t)GPIOC->IDR;
     pf_D = (uint16_t)GPIOD->IDR; pf_E = (uint16_t)GPIOE->IDR;
@@ -308,6 +465,39 @@ static void MX_CAN1_Init(void)
 }
 
 /**
+  * @brief USART2 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_USART2_UART_Init(void)
+{
+
+  /* USER CODE BEGIN USART2_Init 0 */
+
+  /* USER CODE END USART2_Init 0 */
+
+  /* USER CODE BEGIN USART2_Init 1 */
+
+  /* USER CODE END USART2_Init 1 */
+  huart2.Instance = USART2;
+  huart2.Init.BaudRate = 19200;
+  huart2.Init.WordLength = UART_WORDLENGTH_8B;
+  huart2.Init.StopBits = UART_STOPBITS_1;
+  huart2.Init.Parity = UART_PARITY_NONE;
+  huart2.Init.Mode = UART_MODE_TX_RX;
+  huart2.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+  huart2.Init.OverSampling = UART_OVERSAMPLING_16;
+  if (HAL_LIN_Init(&huart2, UART_LINBREAKDETECTLENGTH_10B) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN USART2_Init 2 */
+
+  /* USER CODE END USART2_Init 2 */
+
+}
+
+/**
   * @brief GPIO Initialization Function
   * @param None
   * @retval None
@@ -320,6 +510,7 @@ static void MX_GPIO_Init(void)
   /* USER CODE END MX_GPIO_Init_1 */
 
   /* GPIO Ports Clock Enable */
+  __HAL_RCC_GPIOE_CLK_ENABLE();
   __HAL_RCC_GPIOH_CLK_ENABLE();
   __HAL_RCC_GPIOC_CLK_ENABLE();
   __HAL_RCC_GPIOA_CLK_ENABLE();
@@ -328,11 +519,23 @@ static void MX_GPIO_Init(void)
   /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(GPIOA, GPIO_PIN_6|GPIO_PIN_7, GPIO_PIN_SET);
 
-  /*Configure GPIO pin : PC0 */
-  GPIO_InitStruct.Pin = GPIO_PIN_0;
+  /*Configure GPIO pins : PE3 PE4 */
+  GPIO_InitStruct.Pin = GPIO_PIN_3|GPIO_PIN_4;
+  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+  GPIO_InitStruct.Pull = GPIO_PULLUP;
+  HAL_GPIO_Init(GPIOE, &GPIO_InitStruct);
+
+  /*Configure GPIO pins : PC0 PC1 */
+  GPIO_InitStruct.Pin = GPIO_PIN_0|GPIO_PIN_1;
   GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
   GPIO_InitStruct.Pull = GPIO_PULLUP;
   HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
+
+  /*Configure GPIO pin : PA0 */
+  GPIO_InitStruct.Pin = GPIO_PIN_0;
+  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+  GPIO_InitStruct.Pull = GPIO_PULLDOWN;
+  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
   /*Configure GPIO pins : PA6 PA7 */
   GPIO_InitStruct.Pin = GPIO_PIN_6|GPIO_PIN_7;
