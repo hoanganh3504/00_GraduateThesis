@@ -90,6 +90,12 @@ volatile uint8_t  lin_fb_valid  = 0u;   /* 1 = fresh feedback available */
 volatile uint32_t lin_tx_cnt    = 0u;   /* frames successfully sent  (slot 0) */
 volatile uint32_t lin_rx_cnt    = 0u;   /* frames successfully received (slot 1) */
 volatile uint32_t lin_rx_err    = 0u;   /* receive / checksum errors */
+
+/* CAN 0x300: lamp status broadcast to Node 1 */
+CAN_TxHeaderTypeDef TxHeaderLamp;
+uint8_t  TxDataLamp[3];
+uint32_t TxMailboxLamp;
+volatile uint32_t lamp_tx_cnt = 0u;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -245,6 +251,12 @@ TxHeaderIdle.TransmitGlobalTime = DISABLE;
 }
 #endif
   bcm_init(&bcm);
+
+  TxHeaderLamp.StdId = 0x300;
+  TxHeaderLamp.IDE   = CAN_ID_STD;
+  TxHeaderLamp.RTR   = CAN_RTR_DATA;
+  TxHeaderLamp.DLC   = 3;
+  TxHeaderLamp.TransmitGlobalTime = DISABLE;
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -342,6 +354,22 @@ if (HAL_GetTick() - t0 >= 500)
                 }
             }
             slot ^= 1u;
+        }
+    }
+
+    /* ── CAN 0x300: broadcast lamp status to Node 1 every 100 ms ── */
+    {
+        static uint32_t t_lamp_tx = 0u;
+        uint32_t tl = HAL_GetTick();
+        if ((int32_t)(tl - t_lamp_tx) >= 100)
+        {
+            t_lamp_tx = tl;
+            TxDataLamp[0] = lin_lamp_cmd;    /* byte 0: lamp command bits */
+            TxDataLamp[1] = lin_lamp_fb;     /* byte 1: lamp feedback from FLM */
+            TxDataLamp[2] = (lin_fb_valid ? 0x01u : 0x00u)   /* bit 0: feedback valid */
+                          | (lin_rx_err   ? 0x02u : 0x00u);  /* bit 1: LIN error(s) occurred */
+            if (HAL_CAN_AddTxMessage(&hcan1, &TxHeaderLamp, TxDataLamp, &TxMailboxLamp) == HAL_OK)
+                lamp_tx_cnt++;
         }
     }
 

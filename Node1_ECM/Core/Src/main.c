@@ -62,6 +62,12 @@ volatile uint8_t  idle_cmd = 0;       /* from Node 2, ID 0x200: 0 = normal, 1 = 
 volatile uint32_t last_idle_ms = 0;   /* tick of last 0x200 frame */
 volatile uint32_t idle_rx_cnt = 0;
 volatile uint32_t busoff_cnt = 0;      /* number of bus-off events seen */
+
+/* CAN 0x300 RX: lamp status from Node 2 (gateway) */
+volatile uint8_t  lamp_cmd_rx   = 0;   /* byte 0: lamp command bits */
+volatile uint8_t  lamp_fb_rx    = 0;   /* byte 1: lamp feedback from FLM */
+volatile uint8_t  lamp_flags_rx = 0;   /* byte 2: bit0=fb_valid, bit1=LIN error */
+volatile uint32_t lamp_rx_cnt   = 0;   /* number of 0x300 frames received */
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -442,12 +448,27 @@ static void MX_GPIO_Init(void)
 /* USER CODE BEGIN 4 */
 void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *h)
 {
-    if (HAL_CAN_GetRxMessage(h, CAN_RX_FIFO0, &RxHeader, RxData) == HAL_OK &&
-        RxHeader.StdId == 0x200U && RxHeader.IDE == CAN_ID_STD && RxHeader.DLC == 1U)
+    CAN_RxHeaderTypeDef rxh;
+    uint8_t rxd[8];
+
+    if (HAL_CAN_GetRxMessage(h, CAN_RX_FIFO0, &rxh, rxd) != HAL_OK)
+        return;
+
+    if (rxh.IDE != CAN_ID_STD)
+        return;
+
+    if (rxh.StdId == 0x200U && rxh.DLC >= 1U)
     {
-        idle_cmd = (RxData[0] != 0U) ? 1U : 0U;
+        idle_cmd = (rxd[0] != 0U) ? 1U : 0U;
         last_idle_ms = HAL_GetTick();
         idle_rx_cnt++;
+    }
+    else if (rxh.StdId == 0x300U && rxh.DLC >= 3U)
+    {
+        lamp_cmd_rx   = rxd[0];
+        lamp_fb_rx    = rxd[1];
+        lamp_flags_rx = rxd[2];
+        lamp_rx_cnt++;
     }
 }
 /* USER CODE END 4 */
