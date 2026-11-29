@@ -35,6 +35,10 @@
 #define CAN_SELFTEST 0
 #define PIN_FINDER 0   /* 1: read GPIO ports A..E into pf_* to find which pin a button/wire is on. Set 0 when done */
 
+/* ESS (Emergency Stop Signal) threshold: deceleration in 0.1 km/h per 100 ms.
+   20 = 2.0 km/h drop per 100 ms = 20 km/h/s ≈ 5.6 m/s² */
+#define ESS_DECEL_THRESHOLD  20u
+
 /* BCM buttons */
 #define BTN_HEAD_PORT    GPIOE
 #define BTN_HEAD_PIN     GPIO_PIN_4   /* pull-up, active LOW */
@@ -90,6 +94,12 @@ volatile uint8_t  lin_fb_valid  = 0u;   /* 1 = fresh feedback available */
 volatile uint32_t lin_tx_cnt    = 0u;   /* frames successfully sent  (slot 0) */
 volatile uint32_t lin_rx_cnt    = 0u;   /* frames successfully received (slot 1) */
 volatile uint32_t lin_rx_err    = 0u;   /* receive / checksum errors */
+
+/* CAN 0x110 RX: vehicle speed from Node 1 (ECM) */
+volatile uint16_t speed_rx      = 0u;    /* 0..2000 = 0.0..200.0 km/h */
+volatile uint16_t speed_rx_prev = 0u;    /* previous sample for deceleration calc */
+volatile uint32_t speed_rx_cnt  = 0u;
+volatile uint8_t  ess_active    = 0u;    /* 1 = emergency deceleration detected */
 
 /* CAN 0x300: lamp status broadcast to Node 1 */
 CAN_TxHeaderTypeDef TxHeaderLamp;
@@ -325,7 +335,7 @@ if (HAL_GetTick() - t0 >= 500)
             in.btn_turn_l = (HAL_GPIO_ReadPin(BTN_TURN_L_PORT, BTN_TURN_L_PIN) == GPIO_PIN_RESET) ? 1u : 0u;  /* PE3 active LOW  */
             in.btn_turn_r = (HAL_GPIO_ReadPin(BTN_TURN_R_PORT, BTN_TURN_R_PIN) == GPIO_PIN_SET)   ? 1u : 0u;  /* PA0 active HIGH */
             in.btn_haz    = (HAL_GPIO_ReadPin(BTN_HAZ_PORT,    BTN_HAZ_PIN)    == GPIO_PIN_RESET) ? 1u : 0u;  /* PC1 active LOW  */
-            in.ess_active = 0u;                                                                               /* ESS source (CAN) not wired yet */
+            in.ess_active = ess_active;                                                                        /* ESS from CAN 0x110 speed decel */
             lin_lamp_cmd  = bcm_step(&bcm, &in, tb);
         }
     }
@@ -551,12 +561,37 @@ static void MX_GPIO_Init(void)
 /* USER CODE BEGIN 4 */
 void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *h)
 {
-    if (HAL_CAN_GetRxMessage(h, CAN_RX_FIFO0, &RxHeader, RxData) == HAL_OK &&
-        RxHeader.StdId == 0x100U && RxHeader.IDE == CAN_ID_STD && RxHeader.DLC == 2U)
+    CAN_RxHeaderTypeDef rxh;
+    uint8_t rxd[8];
+
+    if (HAL_CAN_GetRxMessage(h, CAN_RX_FIFO0, &rxh, rxd) != HAL_OK)
+        return;
+
+    if (rxh.IDE != CAN_ID_STD)
+        return;
+
+    if (rxh.StdId == 0x100U && rxh.DLC >= 2U)
     {
-        throttle_raw = (uint16_t)((((uint16_t)RxData[0] << 8) | RxData[1]) & 0x0FFFU);
+        throttle_raw = (uint16_t)((((uint16_t)rxd[0] << 8) | rxd[1]) & 0x0FFFU);
         rx_cnt++;
         if ((rx_cnt % 20U) == 0U) HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_6);   /* D2: heartbeat ~1 Hz */
+    }
+    else if (rxh.StdId == 0x110U && rxh.DLC >= 2U)
+    {
+        speed_rx_prev = speed_rx;
+        speed_rx = (uint16_t)(((uint16_t)rxd[0] << 8) | rxd[1]);
+        speed_rx_cnt++;
+
+        /* ESS: detect rapid deceleration */
+        if (speed_rx_prev > speed_rx &&
+            (uint16_t)(speed_rx_prev - speed_rx) >= ESS_DECEL_THRESHOLD)
+        {
+            ess_active = 1u;
+        }
+        else
+        {
+            ess_active = 0u;
+        }
     }
 }
 /* USER CODE END 4 */

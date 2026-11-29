@@ -31,7 +31,10 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-
+/* Speed model parameters (runs every 50 ms) */
+#define SPEED_MAX        2000u   /* 200.0 km/h in 0.1 km/h units */
+#define SPEED_ACCEL_STEP   10u   /* +10 per 50 ms = 20 km/h/s acceleration */
+#define SPEED_DECEL_STEP   15u   /* -15 per 50 ms = 30 km/h/s deceleration (braking) */
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -62,6 +65,15 @@ volatile uint8_t  idle_cmd = 0;       /* from Node 2, ID 0x200: 0 = normal, 1 = 
 volatile uint32_t last_idle_ms = 0;   /* tick of last 0x200 frame */
 volatile uint32_t idle_rx_cnt = 0;
 volatile uint32_t busoff_cnt = 0;      /* number of bus-off events seen */
+
+/* Speed model */
+volatile uint16_t vehicle_speed = 0;   /* 0..2000 = 0.0..200.0 km/h (0.1 km/h units) */
+
+/* CAN 0x110: speed broadcast to Node 2 */
+CAN_TxHeaderTypeDef TxHeaderSpeed;
+uint8_t  TxDataSpeed[2];
+uint32_t TxMailboxSpeed;
+volatile uint32_t speed_tx_cnt = 0;
 
 /* CAN 0x300 RX: lamp status from Node 2 (gateway) */
 volatile uint8_t  lamp_cmd_rx   = 0;   /* byte 0: lamp command bits */
@@ -167,6 +179,13 @@ TxHeader.IDE = CAN_ID_STD;
 TxHeader.RTR = CAN_RTR_DATA;
 TxHeader.DLC = 2;
 TxHeader.TransmitGlobalTime = DISABLE;
+
+TxHeaderSpeed.StdId = 0x110;
+TxHeaderSpeed.IDE   = CAN_ID_STD;
+TxHeaderSpeed.RTR   = CAN_RTR_DATA;
+TxHeaderSpeed.DLC   = 2;
+TxHeaderSpeed.TransmitGlobalTime = DISABLE;
+
 if (HAL_ADCEx_Calibration_Start(&hadc1) != HAL_OK) {
     HAL_GPIO_WritePin(GPIOA, GPIO_PIN_8, GPIO_PIN_RESET);   /* D0 on: ADC calibration failed */
     while (1) {}
@@ -217,6 +236,34 @@ if (HAL_ADCEx_Calibration_Start(&hadc1) != HAL_OK) {
                 }
             }
             HAL_ADC_Stop(&hadc1);
+
+            /* ── Speed model: throttle_tx -> vehicle_speed (ramp) ── */
+            {
+                uint16_t target = (uint16_t)((uint32_t)throttle_tx * SPEED_MAX / 4095u);
+                if (vehicle_speed < target)
+                {
+                    uint16_t gap = target - vehicle_speed;
+                    vehicle_speed += (gap < SPEED_ACCEL_STEP) ? gap : SPEED_ACCEL_STEP;
+                }
+                else if (vehicle_speed > target)
+                {
+                    uint16_t gap = vehicle_speed - target;
+                    vehicle_speed -= (gap < SPEED_DECEL_STEP) ? gap : SPEED_DECEL_STEP;
+                }
+            }
+        }
+
+        /* ── CAN 0x110: broadcast vehicle speed to Node 2 every 100 ms ── */
+        {
+            static uint32_t t_speed = 0;
+            if ((int32_t)(t_now - t_speed) >= 100)
+            {
+                t_speed = t_now;
+                TxDataSpeed[0] = (uint8_t)(vehicle_speed >> 8);
+                TxDataSpeed[1] = (uint8_t)(vehicle_speed & 0xFFu);
+                if (HAL_CAN_AddTxMessage(&hcan, &TxHeaderSpeed, TxDataSpeed, &TxMailboxSpeed) == HAL_OK)
+                    speed_tx_cnt++;
+            }
         }
     }
   }
