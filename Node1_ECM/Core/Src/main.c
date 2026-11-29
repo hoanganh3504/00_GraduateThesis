@@ -35,6 +35,18 @@
 #define SPEED_MAX        2000u   /* 200.0 km/h in 0.1 km/h units */
 #define SPEED_ACCEL_STEP   10u   /* +10 per 50 ms = 20 km/h/s acceleration */
 #define SPEED_DECEL_STEP   15u   /* -15 per 50 ms = 30 km/h/s deceleration (braking) */
+
+/* Stepper motor (28BYJ-48 + ULN2003) — speedometer gauge */
+#define STEPPER_IN1_PORT  GPIOB
+#define STEPPER_IN1_PIN   GPIO_PIN_12
+#define STEPPER_IN2_PORT  GPIOB
+#define STEPPER_IN2_PIN   GPIO_PIN_13
+#define STEPPER_IN3_PORT  GPIOB
+#define STEPPER_IN3_PIN   GPIO_PIN_14
+#define STEPPER_IN4_PORT  GPIOB
+#define STEPPER_IN4_PIN   GPIO_PIN_15
+#define STEPPER_HALF_STEPS_REV  4096u   /* 28BYJ-48 half-step: 4096 steps/rev */
+#define STEPPER_GAUGE_STEPS     3072u   /* 270 degrees = 3072 half-steps */
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -80,6 +92,11 @@ volatile uint8_t  lamp_cmd_rx   = 0;   /* byte 0: lamp command bits */
 volatile uint8_t  lamp_fb_rx    = 0;   /* byte 1: lamp feedback from FLM */
 volatile uint8_t  lamp_flags_rx = 0;   /* byte 2: bit0=fb_valid, bit1=LIN error */
 volatile uint32_t lamp_rx_cnt   = 0;   /* number of 0x300 frames received */
+
+/* Stepper gauge */
+volatile int32_t  stepper_pos    = 0;   /* current position (half-steps from 0) */
+volatile int32_t  stepper_target = 0;   /* target position mapped from vehicle_speed */
+volatile uint8_t  stepper_idx    = 0;   /* current phase index 0..7 */
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -94,6 +111,52 @@ static void MX_ADC1_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+
+/* Half-step sequence for 28BYJ-48 (IN1 IN2 IN3 IN4) */
+static const uint8_t stepper_seq[8][4] = {
+    {1, 0, 0, 0},
+    {1, 1, 0, 0},
+    {0, 1, 0, 0},
+    {0, 1, 1, 0},
+    {0, 0, 1, 0},
+    {0, 0, 1, 1},
+    {0, 0, 0, 1},
+    {1, 0, 0, 1},
+};
+
+static void stepper_set_phase(uint8_t idx)
+{
+    const uint8_t *s = stepper_seq[idx & 7u];
+    HAL_GPIO_WritePin(STEPPER_IN1_PORT, STEPPER_IN1_PIN, s[0] ? GPIO_PIN_SET : GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(STEPPER_IN2_PORT, STEPPER_IN2_PIN, s[1] ? GPIO_PIN_SET : GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(STEPPER_IN3_PORT, STEPPER_IN3_PIN, s[2] ? GPIO_PIN_SET : GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(STEPPER_IN4_PORT, STEPPER_IN4_PIN, s[3] ? GPIO_PIN_SET : GPIO_PIN_RESET);
+}
+
+/** Step one half-step toward target. Call at ~500 Hz (every 2 ms). */
+static void stepper_update(void)
+{
+    if (stepper_pos < stepper_target)
+    {
+        stepper_idx = (stepper_idx + 1u) & 7u;   /* forward */
+        stepper_set_phase(stepper_idx);
+        stepper_pos++;
+    }
+    else if (stepper_pos > stepper_target)
+    {
+        stepper_idx = (stepper_idx - 1u) & 7u;   /* reverse */
+        stepper_set_phase(stepper_idx);
+        stepper_pos--;
+    }
+    else
+    {
+        /* At target: de-energize coils to save power & reduce heat */
+        HAL_GPIO_WritePin(STEPPER_IN1_PORT, STEPPER_IN1_PIN, GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(STEPPER_IN2_PORT, STEPPER_IN2_PIN, GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(STEPPER_IN3_PORT, STEPPER_IN3_PIN, GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(STEPPER_IN4_PORT, STEPPER_IN4_PIN, GPIO_PIN_RESET);
+    }
+}
 
 /* USER CODE END 0 */
 
@@ -186,6 +249,17 @@ TxHeaderSpeed.RTR   = CAN_RTR_DATA;
 TxHeaderSpeed.DLC   = 2;
 TxHeaderSpeed.TransmitGlobalTime = DISABLE;
 
+/* ── Stepper GPIO init: PB12..PB15 as push-pull output ── */
+{
+    GPIO_InitTypeDef sg = {0};
+    sg.Pin   = GPIO_PIN_12 | GPIO_PIN_13 | GPIO_PIN_14 | GPIO_PIN_15;
+    sg.Mode  = GPIO_MODE_OUTPUT_PP;
+    sg.Pull  = GPIO_NOPULL;
+    sg.Speed = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(GPIOB, &sg);
+    /* All pins low = de-energized at startup */
+}
+
 if (HAL_ADCEx_Calibration_Start(&hadc1) != HAL_OK) {
     HAL_GPIO_WritePin(GPIOA, GPIO_PIN_8, GPIO_PIN_RESET);   /* D0 on: ADC calibration failed */
     while (1) {}
@@ -250,6 +324,17 @@ if (HAL_ADCEx_Calibration_Start(&hadc1) != HAL_OK) {
                     uint16_t gap = vehicle_speed - target;
                     vehicle_speed -= (gap < SPEED_DECEL_STEP) ? gap : SPEED_DECEL_STEP;
                 }
+            }
+        }
+
+        /* ── Stepper gauge: map vehicle_speed → target, step every 2 ms ── */
+        {
+            static uint32_t t_step = 0;
+            stepper_target = (int32_t)((uint32_t)vehicle_speed * STEPPER_GAUGE_STEPS / SPEED_MAX);
+            if ((int32_t)(t_now - t_step) >= 2)
+            {
+                t_step = t_now;
+                stepper_update();
             }
         }
 
