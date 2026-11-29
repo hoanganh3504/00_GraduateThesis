@@ -83,6 +83,9 @@ volatile uint16_t pf_A = 0, pf_B = 0, pf_C = 0, pf_D = 0, pf_E = 0;   /* pin fin
 
 /* LIN master state */
 volatile uint8_t  lin_lamp_cmd  = 0u;   /* bits: HEAD=0, TURN_L=1, TURN_R=2 */
+volatile uint8_t  bcm_head      = 0u;   /* headlamp on/off */
+volatile uint8_t  bcm_turn      = 0u;   /* 0 = none, 1 = left, 2 = right */
+volatile uint8_t  bcm_haz       = 0u;   /* hazard on/off, has priority over turn */
 volatile uint8_t  lin_lamp_fb   = 0u;   /* latest feedback byte from FLM */
 volatile uint8_t  lin_fb_valid  = 0u;   /* 1 = fresh feedback available */
 volatile uint32_t lin_tx_cnt    = 0u;   /* frames successfully sent  (slot 0) */
@@ -298,52 +301,53 @@ if (HAL_GetTick() - t0 >= 500)
             if (HAL_CAN_AddTxMessage(&hcan1, &TxHeaderIdle, TxDataIdle, &TxMailboxIdle) == HAL_OK) idle_tx_cnt++;
         }
     }
-    /* ── BCM buttons: debounced toggle (50 ms), edge-detect on press ── */
+    /* ── BCM buttons: debounced edge-detect (50 ms). State kept in bcm_head/bcm_turn/bcm_haz,
+          lin_lamp_cmd is derived below. Hazard has priority: turn buttons ignored while hazard on. ── */
     {
         uint32_t tb = HAL_GetTick();
         /* Headlamp - PE4, pull-up, active LOW */
         {
             static uint8_t  p = 1u; static uint32_t t = 0u;
             uint8_t r = (HAL_GPIO_ReadPin(BTN_HEAD_PORT, BTN_HEAD_PIN) == GPIO_PIN_RESET) ? 1u : 0u;
-            if (r && !p && (int32_t)(tb - t) > 50) { lin_lamp_cmd ^= LAMP_HEAD; t = tb; }
+            if (r && !p && (int32_t)(tb - t) > 50) { bcm_head ^= 1u; t = tb; }
             p = r;
         }
-        /* Turn left - PE3, pull-up, active LOW  (mutually exclusive with right) */
+        /* Turn left - PE3, pull-up, active LOW */
         {
             static uint8_t  p = 1u; static uint32_t t = 0u;
             uint8_t r = (HAL_GPIO_ReadPin(BTN_TURN_L_PORT, BTN_TURN_L_PIN) == GPIO_PIN_RESET) ? 1u : 0u;
             if (r && !p && (int32_t)(tb - t) > 50)
             {
-                if (lin_lamp_cmd & LAMP_LEFT) lin_lamp_cmd &= ~LAMP_LEFT;
-                else { lin_lamp_cmd &= ~LAMP_RIGHT; lin_lamp_cmd |= LAMP_LEFT; }
+                if (!bcm_haz) bcm_turn = (bcm_turn == 1u) ? 0u : 1u;
                 t = tb;
             }
             p = r;
         }
-        /* Turn right - PA0 WK_UP, pull-down, active HIGH (mutually exclusive with left) */
+        /* Turn right - PA0 WK_UP, pull-down, active HIGH */
         {
             static uint8_t  p = 0u; static uint32_t t = 0u;
             uint8_t r = (HAL_GPIO_ReadPin(BTN_TURN_R_PORT, BTN_TURN_R_PIN) == GPIO_PIN_SET) ? 1u : 0u;
             if (r && !p && (int32_t)(tb - t) > 50)
             {
-                if (lin_lamp_cmd & LAMP_RIGHT) lin_lamp_cmd &= ~LAMP_RIGHT;
-                else { lin_lamp_cmd &= ~LAMP_LEFT; lin_lamp_cmd |= LAMP_RIGHT; }
+                if (!bcm_haz) bcm_turn = (bcm_turn == 2u) ? 0u : 2u;
                 t = tb;
             }
             p = r;
         }
-        /* Hazard - PC1, pull-up, active LOW  (sets both L+R; clears if both already set) */
+        /* Hazard - PC1, pull-up, active LOW */
         {
             static uint8_t  p = 1u; static uint32_t t = 0u;
             uint8_t r = (HAL_GPIO_ReadPin(BTN_HAZ_PORT, BTN_HAZ_PIN) == GPIO_PIN_RESET) ? 1u : 0u;
-            if (r && !p && (int32_t)(tb - t) > 50)
-            {
-                uint8_t haz = LAMP_LEFT | LAMP_RIGHT;
-                if ((lin_lamp_cmd & haz) == haz) lin_lamp_cmd &= ~haz;
-                else lin_lamp_cmd |= haz;
-                t = tb;
-            }
+            if (r && !p && (int32_t)(tb - t) > 50) { bcm_haz ^= 1u; t = tb; }
             p = r;
+        }
+        /* Derive LIN lamp command */
+        {
+            uint8_t c = bcm_head ? LAMP_HEAD : 0u;
+            if (bcm_haz)              c |= (LAMP_LEFT | LAMP_RIGHT);
+            else if (bcm_turn == 1u)  c |= LAMP_LEFT;
+            else if (bcm_turn == 2u)  c |= LAMP_RIGHT;
+            lin_lamp_cmd = c;
         }
     }
 
