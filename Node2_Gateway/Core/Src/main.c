@@ -232,17 +232,21 @@ int main(void)
     }
 }
 #endif
+/* ── CAN RX filter: accept ALL standard IDs (mask = 0 → don't-care) ── */
 CAN_FilterTypeDef f = {0};
 f.FilterBank = 0;
-f.FilterMode = CAN_FILTERMODE_IDMASK;
-f.FilterScale = CAN_FILTERSCALE_32BIT;
-f.FilterIdHigh = 0; f.FilterIdLow = 0;
-f.FilterMaskIdHigh = 0; f.FilterMaskIdLow = 0;
-f.FilterFIFOAssignment = CAN_RX_FIFO0;
+f.FilterMode = CAN_FILTERMODE_IDMASK;    /* ID + mask mode */
+f.FilterScale = CAN_FILTERSCALE_32BIT;    /* single 32-bit filter */
+f.FilterIdHigh = 0; f.FilterIdLow = 0;    /* match any ID */
+f.FilterMaskIdHigh = 0; f.FilterMaskIdLow = 0;   /* mask = 0: all bits don't-care */
+f.FilterFIFOAssignment = CAN_RX_FIFO0;   /* route accepted frames to FIFO 0 */
 f.FilterActivation = ENABLE;
-f.SlaveStartFilterBank = 14;
+f.SlaveStartFilterBank = 14;              /* STM32F4 dual-CAN: filters 0..13 for CAN1 */
 HAL_CAN_ConfigFilter(&hcan1, &f);
 
+/* NOTE: TxHeader is initialized here but NOT used for normal TX in Node 2.
+   Node 2 transmits via TxHeaderIdle (0x200) and TxHeaderLamp (0x300).
+   This header was used during early CAN self-test and is kept for reference. */
 TxHeader.StdId = 0x100;
 TxHeader.IDE = CAN_ID_STD;
 TxHeader.RTR = CAN_RTR_DATA;
@@ -250,24 +254,30 @@ TxHeader.DLC = 2;
 TxHeader.TransmitGlobalTime = DISABLE;
 
 CLEAR_BIT(hcan1.Instance->MCR, CAN_MCR_DBF);   /* keep CAN running while the debugger halts the core */
+
+/* Start CAN peripheral and enable RX + error interrupts */
 if (HAL_CAN_Start(&hcan1) != HAL_OK ||
     HAL_CAN_ActivateNotification(&hcan1,
-        CAN_IT_RX_FIFO0_MSG_PENDING |
-        CAN_IT_BUSOFF |
-        CAN_IT_ERROR_WARNING |
-        CAN_IT_ERROR_PASSIVE |
-        CAN_IT_LAST_ERROR_CODE) != HAL_OK)
+        CAN_IT_RX_FIFO0_MSG_PENDING |   /* new frame in FIFO 0 */
+        CAN_IT_BUSOFF |                 /* bus-off event */
+        CAN_IT_ERROR_WARNING |           /* TEC/REC reached warning level */
+        CAN_IT_ERROR_PASSIVE |           /* entered error-passive state */
+        CAN_IT_LAST_ERROR_CODE) != HAL_OK)   /* bit/stuff/form/CRC error */
 {
-    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_7, GPIO_PIN_RESET);   /* D3 sáng: lỗi khởi động */
+    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_7, GPIO_PIN_RESET);   /* D3 on: CAN init failed */
     while (1) {}
 }
 last_can_rx_tick = HAL_GetTick();   /* DFC: start comm timeout only after CAN is up */
 
+/* ── CAN TX header: ID 0x200 — idle command (Node 2 → Node 1, every 200 ms) ── */
 TxHeaderIdle.StdId = 0x200;
 TxHeaderIdle.IDE = CAN_ID_STD;
 TxHeaderIdle.RTR = CAN_RTR_DATA;
-TxHeaderIdle.DLC = 1;
+TxHeaderIdle.DLC = 1;             /* 1 byte: idle_mode (0=normal, 1=idle) */
 TxHeaderIdle.TransmitGlobalTime = DISABLE;
+/* Pin finder: configure all pins on ports C/D/E as pull-up inputs so we can
+   read raw IDR values in the debugger to identify which pin a button is wired to.
+   Set PIN_FINDER=0 when done — it overrides normal GPIO config on those ports. */
 #if PIN_FINDER
 {
     GPIO_InitTypeDef gf = {0};
@@ -278,10 +288,11 @@ TxHeaderIdle.TransmitGlobalTime = DISABLE;
 #endif
   bcm_init(&bcm);
 
+  /* ── CAN TX header: ID 0x300 — lamp status broadcast (Node 2 → Node 1, every 100 ms) ── */
   TxHeaderLamp.StdId = 0x300;
   TxHeaderLamp.IDE   = CAN_ID_STD;
   TxHeaderLamp.RTR   = CAN_RTR_DATA;
-  TxHeaderLamp.DLC   = 3;
+  TxHeaderLamp.DLC   = 3;             /* 3 bytes: cmd | feedback | flags */
   TxHeaderLamp.TransmitGlobalTime = DISABLE;
   /* USER CODE END 2 */
 
@@ -323,7 +334,7 @@ if (HAL_GetTick() - t0 >= 500)
                 idle_t = t_now - 200U;      /* send immediately */
             }
         }
-        HAL_GPIO_WritePin(GPIOA, GPIO_PIN_7, (btn_stable != 0U) ? GPIO_PIN_SET : GPIO_PIN_RESET);   /* D3 on while (debounced) pressed */
+        HAL_GPIO_WritePin(GPIOA, GPIO_PIN_7, (btn_stable != 0U) ? GPIO_PIN_SET : GPIO_PIN_RESET);   /* D3 on while button is held (debounced) */
 
         /* ── Bus-off recovery: once ABOM clears BOFF, re-activate RX interrupt ── */
         if (busoff_recovering)
@@ -350,10 +361,11 @@ if (HAL_GetTick() - t0 >= 500)
                 comm_lost = 0U;    /* "healing": fault disappears → counter reset */
         }
 
-        if ((t_now - idle_t) >= 200U)   /* repeat every 200 ms so Node 1 keeps the state */
+        /* ── Transmit idle command (CAN 0x200) every 200 ms so Node 1 tracks the state ── */
+        if ((t_now - idle_t) >= 200U)
         {
             idle_t = t_now;
-            TxDataIdle[0] = idle_mode;
+            TxDataIdle[0] = idle_mode;   /* 0 = normal, 1 = idle (force throttle to 0) */
             if (HAL_CAN_AddTxMessage(&hcan1, &TxHeaderIdle, TxDataIdle, &TxMailboxIdle) == HAL_OK) idle_tx_cnt++;
         }
     }
@@ -417,6 +429,7 @@ if (HAL_GetTick() - t0 >= 500)
         }
     }
 
+/* Pin finder: snapshot all GPIO port input registers for live-watch in debugger */
 #if PIN_FINDER
     pf_A = (uint16_t)GPIOA->IDR; pf_B = (uint16_t)GPIOB->IDR; pf_C = (uint16_t)GPIOC->IDR;
     pf_D = (uint16_t)GPIOD->IDR; pf_E = (uint16_t)GPIOE->IDR;
@@ -593,6 +606,8 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+
+/* ── CAN RX ISR callback: called by HAL when a new frame arrives in FIFO 0 ── */
 void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *h)
 {
     CAN_RxHeaderTypeDef rxh;
@@ -601,9 +616,11 @@ void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *h)
     if (HAL_CAN_GetRxMessage(h, CAN_RX_FIFO0, &rxh, rxd) != HAL_OK)
         return;
 
+    /* Ignore extended-ID frames — this network uses standard 11-bit IDs only */
     if (rxh.IDE != CAN_ID_STD)
         return;
 
+    /* ID 0x100 (from Node 1): throttle position — 2 bytes big-endian (0..4095) */
     if (rxh.StdId == 0x100U && rxh.DLC >= 2U)
     {
         throttle_raw = (uint16_t)((((uint16_t)rxd[0] << 8) | rxd[1]) & 0x0FFFU);
@@ -611,22 +628,25 @@ void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *h)
         if ((rx_cnt % 20U) == 0U) HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_6);   /* D2: heartbeat ~1 Hz */
         last_can_rx_tick = HAL_GetTick();   /* DFC: reset comm timeout counter */
     }
+    /* ID 0x110 (from Node 1): vehicle speed — 2 bytes big-endian (0..2000 = 0.0..200.0 km/h) */
     else if (rxh.StdId == 0x110U && rxh.DLC >= 2U)
     {
-        speed_rx_prev = speed_rx;
+        speed_rx_prev = speed_rx;   /* save previous sample for deceleration calculation */
         speed_rx = (uint16_t)(((uint16_t)rxd[0] << 8) | rxd[1]);
         speed_rx_cnt++;
         last_can_rx_tick = HAL_GetTick();   /* DFC: reset comm timeout counter */
 
-        /* ESS: detect rapid deceleration */
+        /* ESS (Emergency Stop Signal): detect rapid deceleration.
+           If speed drops by >= ESS_DECEL_THRESHOLD between consecutive 100 ms samples,
+           activate hazard lights through BCM. */
         if (speed_rx_prev > speed_rx &&
             (uint16_t)(speed_rx_prev - speed_rx) >= ESS_DECEL_THRESHOLD)
         {
-            ess_active = 1u;
+            ess_active = 1u;   /* rapid deceleration detected → trigger hazard */
         }
         else
         {
-            ess_active = 0u;
+            ess_active = 0u;   /* no rapid deceleration → clear ESS */
         }
     }
 }
