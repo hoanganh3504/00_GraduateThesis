@@ -39,6 +39,10 @@
    20 = 2.0 km/h drop per 100 ms = 20 km/h/s ≈ 5.6 m/s² */
 #define ESS_DECEL_THRESHOLD  20u
 
+/* DFC-style CAN communication timeout (inspired by DDRC "in a row" debounce).
+   If no valid CAN frame arrives within COMM_TIMEOUT_MS, raise comm_lost fault. */
+#define COMM_TIMEOUT_MS  3000u   /* 3 s — "in a row" debounce time for defect */
+
 /* BCM buttons */
 #define BTN_HEAD_PORT    GPIOE
 #define BTN_HEAD_PIN     GPIO_PIN_4   /* pull-up, active LOW */
@@ -85,6 +89,10 @@ volatile uint32_t idle_tx_cnt = 0;
 volatile uint32_t press_cnt = 0;        /* debounced button presses accepted */
 volatile uint32_t busoff_cnt = 0;       /* number of bus-off events seen */
 volatile uint8_t  busoff_recovering = 0; /* 1 while ABOM recovery in progress */
+
+/* DFC communication timeout — "in a row" time debounce */
+volatile uint32_t last_can_rx_tick = 0;  /* tick of last valid CAN RX frame */
+volatile uint8_t  comm_lost        = 0;  /* 1 = no CAN RX for COMM_TIMEOUT_MS */
 volatile uint16_t pf_A = 0, pf_B = 0, pf_C = 0, pf_D = 0, pf_E = 0;   /* pin finder: raw port input values */
 
 /* LIN master state */
@@ -253,6 +261,8 @@ if (HAL_CAN_Start(&hcan1) != HAL_OK ||
     HAL_GPIO_WritePin(GPIOA, GPIO_PIN_7, GPIO_PIN_RESET);   /* D3 sáng: lỗi khởi động */
     while (1) {}
 }
+last_can_rx_tick = HAL_GetTick();   /* DFC: start comm timeout only after CAN is up */
+
 TxHeaderIdle.StdId = 0x200;
 TxHeaderIdle.IDE = CAN_ID_STD;
 TxHeaderIdle.RTR = CAN_RTR_DATA;
@@ -331,6 +341,15 @@ if (HAL_GetTick() - t0 >= 500)
             }
         }
 
+        /* ── DFC comm timeout: "in a row" debounce — no valid CAN RX for 3 s → comm_lost ── */
+        if (last_can_rx_tick != 0U)   /* only check after first frame ever received */
+        {
+            if ((t_now - last_can_rx_tick) >= COMM_TIMEOUT_MS)
+                comm_lost = 1U;
+            else
+                comm_lost = 0U;    /* "healing": fault disappears → counter reset */
+        }
+
         if ((t_now - idle_t) >= 200U)   /* repeat every 200 ms so Node 1 keeps the state */
         {
             idle_t = t_now;
@@ -350,7 +369,7 @@ if (HAL_GetTick() - t0 >= 500)
             in.btn_turn_l = (HAL_GPIO_ReadPin(BTN_TURN_L_PORT, BTN_TURN_L_PIN) == GPIO_PIN_RESET) ? 1u : 0u;  /* PE3 active LOW  */
             in.btn_turn_r = (HAL_GPIO_ReadPin(BTN_TURN_R_PORT, BTN_TURN_R_PIN) == GPIO_PIN_SET)   ? 1u : 0u;  /* PA0 active HIGH */
             in.btn_haz    = (HAL_GPIO_ReadPin(BTN_HAZ_PORT,    BTN_HAZ_PIN)    == GPIO_PIN_RESET) ? 1u : 0u;  /* PC1 active LOW  */
-            in.ess_active = ess_active || busoff_recovering;                                                     /* ESS or CAN bus-off → hazard */
+            in.ess_active = ess_active || busoff_recovering || comm_lost;                                            /* ESS or CAN bus-off or comm timeout → hazard */
             lin_lamp_cmd  = bcm_step(&bcm, &in, tb);
         }
     }
@@ -590,12 +609,14 @@ void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *h)
         throttle_raw = (uint16_t)((((uint16_t)rxd[0] << 8) | rxd[1]) & 0x0FFFU);
         rx_cnt++;
         if ((rx_cnt % 20U) == 0U) HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_6);   /* D2: heartbeat ~1 Hz */
+        last_can_rx_tick = HAL_GetTick();   /* DFC: reset comm timeout counter */
     }
     else if (rxh.StdId == 0x110U && rxh.DLC >= 2U)
     {
         speed_rx_prev = speed_rx;
         speed_rx = (uint16_t)(((uint16_t)rxd[0] << 8) | rxd[1]);
         speed_rx_cnt++;
+        last_can_rx_tick = HAL_GetTick();   /* DFC: reset comm timeout counter */
 
         /* ESS: detect rapid deceleration */
         if (speed_rx_prev > speed_rx &&

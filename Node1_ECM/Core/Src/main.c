@@ -36,6 +36,10 @@
 #define SPEED_ACCEL_STEP   10u   /* +10 per 50 ms = 20 km/h/s acceleration */
 #define SPEED_DECEL_STEP   15u   /* -15 per 50 ms = 30 km/h/s deceleration (braking) */
 
+/* DFC-style CAN communication timeout (inspired by DDRC "in a row" debounce).
+   If no valid CAN frame arrives within COMM_TIMEOUT_MS, raise comm_lost fault. */
+#define COMM_TIMEOUT_MS  3000u   /* 3 s — "in a row" debounce time for defect */
+
 /* Stepper motor (28BYJ-48 + ULN2003) — speedometer gauge */
 #define STEPPER_IN1_PORT  GPIOB
 #define STEPPER_IN1_PIN   GPIO_PIN_12
@@ -78,6 +82,10 @@ volatile uint32_t last_idle_ms = 0;   /* tick of last 0x200 frame */
 volatile uint32_t idle_rx_cnt = 0;
 volatile uint32_t busoff_cnt = 0;      /* number of bus-off events seen */
 volatile uint8_t  busoff_recovering = 0; /* 1 while ABOM recovery in progress */
+
+/* DFC communication timeout — "in a row" time debounce */
+volatile uint32_t last_can_rx_tick = 0;  /* tick of last valid CAN RX frame */
+volatile uint8_t  comm_lost        = 0;  /* 1 = no CAN RX for COMM_TIMEOUT_MS */
 
 /* Speed model */
 volatile uint16_t vehicle_speed = 0;   /* 0..2000 = 0.0..200.0 km/h (0.1 km/h units) */
@@ -266,6 +274,8 @@ TxHeaderSpeed.TransmitGlobalTime = DISABLE;
     /* All pins low = de-energized at startup */
 }
 
+last_can_rx_tick = HAL_GetTick();   /* DFC: start comm timeout only after CAN is up */
+
 if (HAL_ADCEx_Calibration_Start(&hadc1) != HAL_OK) {
     HAL_GPIO_WritePin(GPIOA, GPIO_PIN_8, GPIO_PIN_RESET);   /* D0 on: ADC calibration failed */
     while (1) {}
@@ -299,6 +309,15 @@ if (HAL_ADCEx_Calibration_Start(&hadc1) != HAL_OK) {
             }
         }
 
+        /* ── DFC comm timeout: "in a row" debounce — no valid CAN RX for 3 s → comm_lost ── */
+        if (last_can_rx_tick != 0U)   /* only check after first frame ever received */
+        {
+            if ((t_now - last_can_rx_tick) >= COMM_TIMEOUT_MS)
+                comm_lost = 1U;
+            else
+                comm_lost = 0U;    /* "healing": fault disappears → counter reset */
+        }
+
         /* Fail-safe: no 0x200 frame for 1 s -> back to normal mode */
         if ((idle_cmd != 0U) && ((int32_t)(t_now - last_idle_ms) > 1000)) idle_cmd = 0U;
         HAL_GPIO_WritePin(GPIOD, GPIO_PIN_2, (idle_cmd != 0U) ? GPIO_PIN_RESET : GPIO_PIN_SET);   /* D1 on = idle */
@@ -310,7 +329,7 @@ if (HAL_ADCEx_Calibration_Start(&hadc1) != HAL_OK) {
             if (HAL_ADC_PollForConversion(&hadc1, 5) == HAL_OK)
             {
                 throttle_raw = (uint16_t)HAL_ADC_GetValue(&hadc1);
-                throttle_tx  = (idle_cmd != 0U || busoff_recovering) ? 0U : throttle_raw;
+                throttle_tx  = (idle_cmd != 0U || busoff_recovering || comm_lost) ? 0U : throttle_raw;
                 TxData[0] = (uint8_t)(throttle_tx >> 8);
                 TxData[1] = (uint8_t)(throttle_tx & 0xFFU);
                 if (HAL_CAN_AddTxMessage(&hcan, &TxHeader, TxData, &TxMailbox) == HAL_OK)
@@ -609,6 +628,7 @@ void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *h)
         idle_cmd = (rxd[0] != 0U) ? 1U : 0U;
         last_idle_ms = HAL_GetTick();
         idle_rx_cnt++;
+        last_can_rx_tick = HAL_GetTick();   /* DFC: reset comm timeout counter */
     }
     else if (rxh.StdId == 0x300U && rxh.DLC >= 3U)
     {
@@ -616,6 +636,7 @@ void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *h)
         lamp_fb_rx    = rxd[1];
         lamp_flags_rx = rxd[2];
         lamp_rx_cnt++;
+        last_can_rx_tick = HAL_GetTick();   /* DFC: reset comm timeout counter */
     }
 }
 
