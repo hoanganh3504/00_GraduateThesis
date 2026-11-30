@@ -310,7 +310,7 @@ if (HAL_ADCEx_Calibration_Start(&hadc1) != HAL_OK) {
             if (HAL_ADC_PollForConversion(&hadc1, 5) == HAL_OK)
             {
                 throttle_raw = (uint16_t)HAL_ADC_GetValue(&hadc1);
-                throttle_tx  = (idle_cmd != 0U) ? 0U : throttle_raw;
+                throttle_tx  = (idle_cmd != 0U || busoff_recovering) ? 0U : throttle_raw;
                 TxData[0] = (uint8_t)(throttle_tx >> 8);
                 TxData[1] = (uint8_t)(throttle_tx & 0xFFU);
                 if (HAL_CAN_AddTxMessage(&hcan, &TxHeader, TxData, &TxMailbox) == HAL_OK)

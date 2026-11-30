@@ -350,7 +350,7 @@ if (HAL_GetTick() - t0 >= 500)
             in.btn_turn_l = (HAL_GPIO_ReadPin(BTN_TURN_L_PORT, BTN_TURN_L_PIN) == GPIO_PIN_RESET) ? 1u : 0u;  /* PE3 active LOW  */
             in.btn_turn_r = (HAL_GPIO_ReadPin(BTN_TURN_R_PORT, BTN_TURN_R_PIN) == GPIO_PIN_SET)   ? 1u : 0u;  /* PA0 active HIGH */
             in.btn_haz    = (HAL_GPIO_ReadPin(BTN_HAZ_PORT,    BTN_HAZ_PIN)    == GPIO_PIN_RESET) ? 1u : 0u;  /* PC1 active LOW  */
-            in.ess_active = ess_active;                                                                        /* ESS from CAN 0x110 speed decel */
+            in.ess_active = ess_active || busoff_recovering;                                                     /* ESS or CAN bus-off → hazard */
             lin_lamp_cmd  = bcm_step(&bcm, &in, tb);
         }
     }
