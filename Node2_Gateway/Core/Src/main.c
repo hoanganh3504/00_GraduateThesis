@@ -84,6 +84,7 @@ volatile uint8_t  idle_mode = 0;         /* 0 = normal, 1 = idle (toggled by but
 volatile uint32_t idle_tx_cnt = 0;
 volatile uint32_t press_cnt = 0;        /* debounced button presses accepted */
 volatile uint32_t busoff_cnt = 0;       /* number of bus-off events seen */
+volatile uint8_t  busoff_recovering = 0; /* 1 while ABOM recovery in progress */
 volatile uint16_t pf_A = 0, pf_B = 0, pf_C = 0, pf_D = 0, pf_E = 0;   /* pin finder: raw port input values */
 
 /* LIN master state */
@@ -242,7 +243,12 @@ TxHeader.TransmitGlobalTime = DISABLE;
 
 CLEAR_BIT(hcan1.Instance->MCR, CAN_MCR_DBF);   /* keep CAN running while the debugger halts the core */
 if (HAL_CAN_Start(&hcan1) != HAL_OK ||
-    HAL_CAN_ActivateNotification(&hcan1, CAN_IT_RX_FIFO0_MSG_PENDING) != HAL_OK)
+    HAL_CAN_ActivateNotification(&hcan1,
+        CAN_IT_RX_FIFO0_MSG_PENDING |
+        CAN_IT_BUSOFF |
+        CAN_IT_ERROR_WARNING |
+        CAN_IT_ERROR_PASSIVE |
+        CAN_IT_LAST_ERROR_CODE) != HAL_OK)
 {
     HAL_GPIO_WritePin(GPIOA, GPIO_PIN_7, GPIO_PIN_RESET);   /* D3 sáng: lỗi khởi động */
     while (1) {}
@@ -293,7 +299,6 @@ if (HAL_GetTick() - t0 >= 500)
         static uint8_t  btn_stable   = 1U;   /* debounced state: 1 = released, 0 = pressed */
         static uint32_t btn_chg_t    = 0U;   /* time of last raw change */
         static uint32_t idle_t       = 0U;
-        static uint8_t  boff_prev    = 0U;
         uint32_t t_now = HAL_GetTick();
         uint8_t  raw = (HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_0) == GPIO_PIN_SET) ? 1U : 0U;
 
@@ -310,10 +315,20 @@ if (HAL_GetTick() - t0 >= 500)
         }
         HAL_GPIO_WritePin(GPIOA, GPIO_PIN_7, (btn_stable != 0U) ? GPIO_PIN_SET : GPIO_PIN_RESET);   /* D3 on while (debounced) pressed */
 
-        {   /* bus-off event counter (AutoBusOff recovers by itself; this only counts) */
-            uint8_t boff = ((hcan1.Instance->ESR & CAN_ESR_BOFF) != 0U) ? 1U : 0U;
-            if ((boff != 0U) && (boff_prev == 0U)) busoff_cnt++;
-            boff_prev = boff;
+        /* ── Bus-off recovery: once ABOM clears BOFF, re-activate RX interrupt ── */
+        if (busoff_recovering)
+        {
+            if ((hcan1.Instance->ESR & CAN_ESR_BOFF) == 0U)   /* ABOM recovery done */
+            {
+                HAL_CAN_ActivateNotification(&hcan1,
+                    CAN_IT_RX_FIFO0_MSG_PENDING |
+                    CAN_IT_BUSOFF |
+                    CAN_IT_ERROR_WARNING |
+                    CAN_IT_ERROR_PASSIVE |
+                    CAN_IT_LAST_ERROR_CODE);
+                busoff_recovering = 0;
+                HAL_GPIO_WritePin(GPIOA, GPIO_PIN_7, GPIO_PIN_SET);  /* D3 off: recovered */
+            }
         }
 
         if ((t_now - idle_t) >= 200U)   /* repeat every 200 ms so Node 1 keeps the state */
@@ -592,6 +607,20 @@ void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *h)
         {
             ess_active = 0u;
         }
+    }
+}
+
+/* ── CAN error callback: bus-off detection & ABOM recovery ── */
+void HAL_CAN_ErrorCallback(CAN_HandleTypeDef *h)
+{
+    uint32_t err = HAL_CAN_GetError(h);
+
+    if (err & HAL_CAN_ERROR_BOF)
+    {
+        busoff_cnt++;
+        busoff_recovering = 1;
+        HAL_GPIO_WritePin(GPIOA, GPIO_PIN_7, GPIO_PIN_RESET);  /* D3 on: bus-off */
+        /* ABOM recovers automatically; main loop re-activates notifications */
     }
 }
 /* USER CODE END 4 */

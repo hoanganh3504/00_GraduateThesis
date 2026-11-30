@@ -77,6 +77,7 @@ volatile uint8_t  idle_cmd = 0;       /* from Node 2, ID 0x200: 0 = normal, 1 = 
 volatile uint32_t last_idle_ms = 0;   /* tick of last 0x200 frame */
 volatile uint32_t idle_rx_cnt = 0;
 volatile uint32_t busoff_cnt = 0;      /* number of bus-off events seen */
+volatile uint8_t  busoff_recovering = 0; /* 1 while ABOM recovery in progress */
 
 /* Speed model */
 volatile uint16_t vehicle_speed = 0;   /* 0..2000 = 0.0..200.0 km/h (0.1 km/h units) */
@@ -232,7 +233,12 @@ if (HAL_CAN_Start(&hcan) != HAL_OK) {
     HAL_GPIO_WritePin(GPIOA, GPIO_PIN_8, GPIO_PIN_RESET); /* D0 sáng: Start lỗi */
     while (1) {}
 }
-if (HAL_CAN_ActivateNotification(&hcan, CAN_IT_RX_FIFO0_MSG_PENDING) != HAL_OK) {
+if (HAL_CAN_ActivateNotification(&hcan,
+        CAN_IT_RX_FIFO0_MSG_PENDING |
+        CAN_IT_BUSOFF |
+        CAN_IT_ERROR_WARNING |
+        CAN_IT_ERROR_PASSIVE |
+        CAN_IT_LAST_ERROR_CODE) != HAL_OK) {
     HAL_GPIO_WritePin(GPIOA, GPIO_PIN_8, GPIO_PIN_RESET);
     while (1) {}
 }
@@ -277,11 +283,20 @@ if (HAL_ADCEx_Calibration_Start(&hadc1) != HAL_OK) {
         static uint32_t t_tx = 0;
         uint32_t t_now = HAL_GetTick();
 
-        {   /* bus-off event counter (AutoBusOff recovers by itself; this only counts) */
-            static uint8_t boff_prev = 0U;
-            uint8_t boff = ((hcan.Instance->ESR & CAN_ESR_BOFF) != 0U) ? 1U : 0U;
-            if ((boff != 0U) && (boff_prev == 0U)) busoff_cnt++;
-            boff_prev = boff;
+        /* ── Bus-off recovery: once ABOM clears BOFF, re-activate RX interrupt ── */
+        if (busoff_recovering)
+        {
+            if ((hcan.Instance->ESR & CAN_ESR_BOFF) == 0U)   /* ABOM recovery done */
+            {
+                HAL_CAN_ActivateNotification(&hcan,
+                    CAN_IT_RX_FIFO0_MSG_PENDING |
+                    CAN_IT_BUSOFF |
+                    CAN_IT_ERROR_WARNING |
+                    CAN_IT_ERROR_PASSIVE |
+                    CAN_IT_LAST_ERROR_CODE);
+                busoff_recovering = 0;
+                HAL_GPIO_WritePin(GPIOC, GPIO_PIN_8, GPIO_PIN_RESET);  /* LED off: recovered */
+            }
         }
 
         /* Fail-safe: no 0x200 frame for 1 s -> back to normal mode */
@@ -601,6 +616,22 @@ void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *h)
         lamp_fb_rx    = rxd[1];
         lamp_flags_rx = rxd[2];
         lamp_rx_cnt++;
+    }
+}
+
+/* ── CAN error callback: bus-off detection & ABOM recovery ── */
+void HAL_CAN_ErrorCallback(CAN_HandleTypeDef *h)
+{
+    uint32_t err = HAL_CAN_GetError(h);
+
+    if (err & HAL_CAN_ERROR_BOF)
+    {
+        busoff_cnt++;
+        busoff_recovering = 1;
+        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_8, GPIO_PIN_SET);  /* LED PC8 on: bus-off */
+        /* ABOM is ENABLE → hardware will auto-recover after 128×11 recessive bits.
+         * After recovery the CAN peripheral re-enters Normal mode automatically.
+         * We re-activate RX notifications in the main loop once BOFF clears.      */
     }
 }
 /* USER CODE END 4 */
