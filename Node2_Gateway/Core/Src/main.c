@@ -23,6 +23,8 @@
 /* USER CODE BEGIN Includes */
 #include "lin_frame.h"
 #include "bcm_app.h"
+#include "ili9341.h"
+#include <stdio.h>       /* snprintf for TFT dashboard formatting */
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -128,6 +130,115 @@ static void MX_USART2_UART_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+
+/* ===== TFT dashboard update (ILI9341 320×240 landscape) =====
+ *
+ * Layout (5×7 font at scale 2 → 29 chars × 17 lines):
+ *   Row  0: Title "CAN-LIN Body Electronics"
+ *   Row  1: separator
+ *   Row  2: Speed + Throttle
+ *   Row  3: Idle mode
+ *   Row  4: separator
+ *   Row  5: Lamp status HEAD / LEFT / RIGHT
+ *   Row  6: HAZ / ESS status
+ *   Row  7: separator
+ *   Row  8: CAN RX count + bus-off count
+ *   Row  9: CAN comm status
+ *   Row 10: separator
+ *   Row 11: LIN TX / RX counts
+ *   Row 12: LIN errors
+ *   Row 13: separator
+ *   Row 14: LIN cmd / feedback hex dump
+ *
+ * Called every 500 ms from main loop.  ~80 ms blocking SPI time.
+ */
+#define TFT_ROW(n)  ((n) * 15u)   /* row height = 7*2 + 1 = 15 px */
+#define TFT_S       2u            /* font scale */
+
+static void display_draw_labels(void)
+{
+    /* Static labels drawn once at boot — never change */
+    ILI9341_DrawString(0, TFT_ROW(0),
+        "CAN-LIN Body Electronics", ILI9341_CYAN, ILI9341_BLACK, TFT_S);
+    ILI9341_DrawString(0, TFT_ROW(1),
+        "-----------------------------", ILI9341_DGRAY, ILI9341_BLACK, TFT_S);
+    ILI9341_DrawString(0, TFT_ROW(4),
+        "-----------------------------", ILI9341_DGRAY, ILI9341_BLACK, TFT_S);
+    ILI9341_DrawString(0, TFT_ROW(7),
+        "-----------------------------", ILI9341_DGRAY, ILI9341_BLACK, TFT_S);
+    ILI9341_DrawString(0, TFT_ROW(10),
+        "-----------------------------", ILI9341_DGRAY, ILI9341_BLACK, TFT_S);
+    ILI9341_DrawString(0, TFT_ROW(13),
+        "-----------------------------", ILI9341_DGRAY, ILI9341_BLACK, TFT_S);
+}
+
+static void display_update(void)
+{
+    char buf[30];
+    const uint16_t W  = ILI9341_WHITE;
+    const uint16_t G  = ILI9341_GREEN;
+    const uint16_t R  = ILI9341_RED;
+    const uint16_t Y  = ILI9341_YELLOW;
+    const uint16_t BG = ILI9341_BLACK;
+
+    /* Row 2: Speed + Throttle */
+    snprintf(buf, sizeof(buf), "Spd:%3u.%u km/h Thr:%-4u",
+             (unsigned)(speed_rx / 10u), (unsigned)(speed_rx % 10u),
+             (unsigned)throttle_raw);
+    ILI9341_DrawString(0, TFT_ROW(2), buf, W, BG, TFT_S);
+
+    /* Row 3: Idle mode */
+    snprintf(buf, sizeof(buf), "Idle: %s", idle_mode ? "ON " : "OFF");
+    ILI9341_DrawString(0, TFT_ROW(3), buf,
+                       idle_mode ? Y : W, BG, TFT_S);
+
+    /* Row 5: Lamp status */
+    snprintf(buf, sizeof(buf), "H:%s L:%s R:%s",
+             (lin_lamp_cmd & LAMP_HEAD)  ? "ON " : "OFF",
+             (lin_lamp_cmd & LAMP_LEFT)  ? "ON " : "OFF",
+             (lin_lamp_cmd & LAMP_RIGHT) ? "ON " : "OFF");
+    ILI9341_DrawString(0, TFT_ROW(5), buf, G, BG, TFT_S);
+
+    /* Row 6: HAZ + ESS */
+    {
+        uint8_t haz_on = ((lin_lamp_cmd & LAMP_LEFT) &&
+                          (lin_lamp_cmd & LAMP_RIGHT)) ? 1u : 0u;
+        snprintf(buf, sizeof(buf), "HAZ:%s  ESS:%s",
+                 haz_on     ? "ON " : "OFF",
+                 ess_active ? "ON " : "OFF");
+        ILI9341_DrawString(0, TFT_ROW(6), buf,
+                           (haz_on || ess_active) ? Y : W, BG, TFT_S);
+    }
+
+    /* Row 8: CAN RX + bus-off */
+    snprintf(buf, sizeof(buf), "CAN RX:%-5lu BOf:%-2lu",
+             (unsigned long)rx_cnt, (unsigned long)busoff_cnt);
+    ILI9341_DrawString(0, TFT_ROW(8), buf,
+                       busoff_cnt ? R : W, BG, TFT_S);
+
+    /* Row 9: Comm status */
+    snprintf(buf, sizeof(buf), "Comm: %s",
+             comm_lost ? "LOST!!" : "OK    ");
+    ILI9341_DrawString(0, TFT_ROW(9), buf,
+                       comm_lost ? R : G, BG, TFT_S);
+
+    /* Row 11: LIN TX / RX */
+    snprintf(buf, sizeof(buf), "LIN TX:%-5lu RX:%-5lu",
+             (unsigned long)lin_tx_cnt, (unsigned long)lin_rx_cnt);
+    ILI9341_DrawString(0, TFT_ROW(11), buf, W, BG, TFT_S);
+
+    /* Row 12: LIN errors */
+    snprintf(buf, sizeof(buf), "LIN Err:%-5lu", (unsigned long)lin_rx_err);
+    ILI9341_DrawString(0, TFT_ROW(12), buf,
+                       lin_rx_err ? R : W, BG, TFT_S);
+
+    /* Row 14: LIN hex dump — command sent vs feedback received */
+    snprintf(buf, sizeof(buf), "Cmd:0x%02X FB:0x%02X V:%u",
+             (unsigned)lin_lamp_cmd, (unsigned)lin_lamp_fb,
+             (unsigned)lin_fb_valid);
+    ILI9341_DrawString(0, TFT_ROW(14), buf, ILI9341_CYAN, BG, TFT_S);
+}
+
 /* ===== LIN master helper functions ===== */
 
 /* Send a LIN frame where master provides the response (BCM -> FLM, e.g. frame 0x10).
@@ -294,6 +405,12 @@ TxHeaderIdle.TransmitGlobalTime = DISABLE;
   TxHeaderLamp.RTR   = CAN_RTR_DATA;
   TxHeaderLamp.DLC   = 3;             /* 3 bytes: cmd | feedback | flags */
   TxHeaderLamp.TransmitGlobalTime = DISABLE;
+
+  /* ── TFT display init (ILI9341 on SPI2, landscape 320×240) ── */
+  ILI9341_Init();
+  ILI9341_FillScreen(ILI9341_BLACK);
+  display_draw_labels();     /* draw static title + separators once */
+  display_update();          /* initial data snapshot */
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -426,6 +543,17 @@ if (HAL_GetTick() - t0 >= 500)
                           | (lin_rx_err   ? 0x02u : 0x00u);  /* bit 1: LIN error(s) occurred */
             if (HAL_CAN_AddTxMessage(&hcan1, &TxHeaderLamp, TxDataLamp, &TxMailboxLamp) == HAL_OK)
                 lamp_tx_cnt++;
+        }
+    }
+
+    /* ── TFT dashboard refresh every 500 ms ── */
+    {
+        static uint32_t t_disp = 0u;
+        uint32_t td = HAL_GetTick();
+        if ((int32_t)(td - t_disp) >= 500)
+        {
+            t_disp = td;
+            display_update();
         }
     }
 
